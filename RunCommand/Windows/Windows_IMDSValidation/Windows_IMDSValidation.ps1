@@ -40,8 +40,9 @@ Disclaimer:
     PS> .\Windows_IMDSValidation.ps1 -AutoFix
 
 .PARAMETER AutoFix
-    When specified, the script attempts to download and install missing intermediate
-    certificates, then re-validates the chain. Default is diagnostic-only (no changes).
+    When specified, the script attempts to install missing certificates from its
+    fingerprint allowlist via HTTPS, then re-validates the chain.
+    Default is diagnostic-only (no changes).
 #>
 
 param(
@@ -74,6 +75,7 @@ $KnownCerts = @(
     [PSCustomObject]@{
         CN          = "DigiCert Global Root G2"
         Thumbprint  = "DF3C24F9BFD666761B268073FE06D1CC8D4F82A4"
+        Sha256      = "CB3CCBB76031E5E0138F8DD39A23F9DE47FFC35E43C1144CEA27D46A5AB1CB5F"
         Type        = "Root CA"
         Store       = "Root"
         Location    = "LocalMachine"
@@ -82,14 +84,16 @@ $KnownCerts = @(
     [PSCustomObject]@{
         CN          = "Microsoft TLS RSA Root G2"
         Thumbprint  = "B5EE89E77326AB2BF1775BD99C19A28947FF8184"
+        Sha256      = "DDCD1E8A20638D4AAFF7201BB1D56452ACD2C759F1686BDC38F73DD15732BDC2"
         Type        = "Cross-signed Intermediate (NOT a root despite its name)"
         Store       = "CA"
         Location    = "LocalMachine"
-        DownloadUrl = "http://caissuers.microsoft.com/pkiops/certs/Microsoft%20TLS%20RSA%20Root%20G2%20-%20xsign.crt"
+        DownloadUrl = "https://www.microsoft.com/pkiops/certs/Microsoft%20TLS%20RSA%20Root%20G2%20-%20xsign.crt"
     },
     [PSCustomObject]@{
         CN          = "Microsoft TLS G2 RSA CA OCSP 04"
         Thumbprint  = "DA6D0400641B45AECC595D24E5037AA6BC09C358"
+        Sha256      = "AC8EA9F2874FD368A3E778B1A0B165EE898DB9B9687C17EDCDC76908AB58C82C"
         Type        = "OCSP Responder Intermediate"
         Store       = "CA"
         Location    = "LocalMachine"
@@ -313,7 +317,7 @@ if ($chainBuilt -and $missingCerts.Count -gt 0) {
     if ($autoDownloaded.Count -gt 0) {
         Write-Host "`n  [NOTE] Chain validation PASSED but $($autoDownloaded.Count) cert(s) are not permanently" -ForegroundColor Yellow
         Write-Host "         installed. They were auto-downloaded via AIA at runtime." -ForegroundColor Yellow
-        Write-Host "         Install them permanently to avoid failures if AIA is blocked." -ForegroundColor Yellow
+        Write-Host "         Use AutoFix for approved certificates; verify fingerprints before any manual import." -ForegroundColor Yellow
     }
 }
 
@@ -420,7 +424,7 @@ foreach ($chk in $certsToCheck) {
 if ($unreachableCount -gt 0 -and ($expiringCerts.Count -gt 0 -or $expiredCerts.Count -gt 0)) {
     Write-Host "`n  [ALERT] AIA is blocked AND certificates are expiring/expired." -ForegroundColor Red
     Write-Host "          This VM cannot auto-download replacements." -ForegroundColor Red
-    Write-Host "          Manually download from the URLs above." -ForegroundColor Yellow
+    Write-Host "          For manual repair, verify fingerprints against an approved source before importing." -ForegroundColor Yellow
 }
 
 # ---- Phase 8: TLS 1.2 Check (Windows-specific) ------------------------------
@@ -521,6 +525,7 @@ if ($chainBuilt -and $chainErrors.Count -eq 0 -and $missingCerts.Count -eq 0 -an
             Write-Host "      Download : $($mc.DownloadUrl)"
             Write-Host "      Install  : $($mc.Location)\$($mc.Store)"
         }
+        Write-Host "`n  Verify fingerprints against an approved source before manually installing certificates." -ForegroundColor Yellow
         Write-Host "`n  After installing certificates:" -ForegroundColor Yellow
         Write-Host "    1. Run: fclip.exe  (from C:\Windows\System32)" -ForegroundColor Yellow
         Write-Host "    2. Restart the VM or sign out and sign back in" -ForegroundColor Yellow
@@ -547,7 +552,66 @@ if ($chainBuilt -and $chainErrors.Count -eq 0 -and $missingCerts.Count -eq 0 -an
 
 Write-Host "`nChain: DigiCert Global Root G2 > Microsoft TLS RSA Root G2 (cross-sign) > OCSP Intermediate > Leaf" -ForegroundColor Cyan
 Write-Host "Additional Information: https://aka.ms/AzVmIMDSValidation" -ForegroundColor Cyan
-# ---- AutoFix Phase: Download, Install, Re-validate --------------------------
+# ---- AutoFix Phase: Download, Verify, Install, Re-validate ------------------
+function Install-VerifiedImdsCertificate {
+    param([string]$Thumbprint)
+
+    # Chain discovery is diagnostic only; both the download and store must come from the allowlist.
+    $approved = $KnownCerts | Where-Object { $_.Thumbprint -eq $Thumbprint }
+    if (-not $approved -or ([uri]$approved.DownloadUrl).Scheme -ne 'https') {
+        throw "No approved HTTPS download or fingerprint; use the documented manual remediation path."
+    }
+
+    $disallowed = New-Object System.Security.Cryptography.X509Certificates.X509Store("Disallowed", $approved.Location)
+    try {
+        $disallowed.Open("ReadOnly")
+        if ($disallowed.Certificates | Where-Object { $_.Thumbprint -eq $Thumbprint }) {
+            throw "Certificate is in the Disallowed store."
+        }
+    } finally {
+        $disallowed.Dispose()
+    }
+
+    $reply = Invoke-WebRequest -Uri $approved.DownloadUrl -UseBasicParsing -TimeoutSec 15 `
+        -MaximumRedirection 0 -ErrorAction Stop
+    if ([int]$reply.StatusCode -ne 200) {
+        throw "Expected HTTP 200 from the approved HTTPS endpoint."
+    }
+    $bytes = [IO.MemoryStream]::new()
+    try {
+        $reply.RawContentStream.CopyTo($bytes)
+        $newCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes.ToArray())
+    } finally {
+        $bytes.Dispose()
+    }
+
+    try {
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $fingerprint = [BitConverter]::ToString($sha256.ComputeHash($newCert.RawData)).Replace('-', '')
+        } finally {
+            $sha256.Dispose()
+        }
+        if ($fingerprint -ne $approved.Sha256) {
+            throw "Downloaded certificate fingerprint did not match the approved SHA-256 fingerprint."
+        }
+        $now = Get-Date
+        if ($now -lt $newCert.NotBefore -or $now -gt $newCert.NotAfter) {
+            throw "Approved certificate is outside its validity period; check the clock and current certificate guidance."
+        }
+
+        $targetStore = New-Object System.Security.Cryptography.X509Certificates.X509Store($approved.Store, $approved.Location)
+        try {
+            $targetStore.Open("ReadWrite")
+            $targetStore.Add($newCert)
+        } finally {
+            $targetStore.Dispose()
+        }
+    } finally {
+        $newCert.Dispose()
+    }
+}
+
 if ($AutoFix) {
     Write-Host "`n=============================================" -ForegroundColor Magenta
     Write-Host " AutoFix: Attempting remediation" -ForegroundColor Magenta
@@ -569,63 +633,18 @@ if ($AutoFix) {
         }
     }
 
-    # Fix expired certs (re-download from AIA)
+    # An expired certificate's fingerprint cannot identify its replacement.
     if ($expiredCerts.Count -gt 0) {
-        Write-Host "`n  Replacing $($expiredCerts.Count) expired certificate(s)..." -ForegroundColor Cyan
-        foreach ($ec in $expiredCerts) {
-            try {
-                $tmpPath = "$env:TEMP\imds_cert_expired_$($ec.Thumbprint).crt"
-                Invoke-WebRequest -Uri $ec.DownloadUrl -OutFile $tmpPath -UseBasicParsing -TimeoutSec 15
-                $targetStore = New-Object System.Security.Cryptography.X509Certificates.X509Store($ec.Store, $ec.Location)
-                $targetStore.Open("ReadWrite")
-                $newCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($tmpPath)
-                $targetStore.Add($newCert)
-                $targetStore.Close()
-                Write-Host "  [OK] Replaced expired $($ec.CN)" -ForegroundColor Green
-                $fixedCount++
-                Remove-Item $tmpPath -Force -ErrorAction SilentlyContinue
-            } catch {
-                Write-Host "  [FAIL] $($ec.CN): $($_.Exception.Message)" -ForegroundColor Red
-                $failedCount++
-            }
-        }
+        Write-Host "  [INFO] Review expired certificates after clock resync. Replacements require separately approved fingerprints." -ForegroundColor Yellow
     }
-
-    # Fix missing certs
-    if ($missingCerts.Count -gt 0) {
-        Write-Host "`n  Installing $($missingCerts.Count) missing certificate(s)..." -ForegroundColor Cyan
-        foreach ($mc in $missingCerts) {
-            # Skip certs in the Disallowed store
-            $disStore = New-Object System.Security.Cryptography.X509Certificates.X509Store("Disallowed", $mc.Location)
-            $disStore.Open("ReadOnly")
-            $inDisallowed = $disStore.Certificates | Where-Object { $_.Thumbprint -eq $mc.Thumbprint }
-            $disStore.Close()
-            if ($inDisallowed) {
-                Write-Host "`n  [SKIP] $($mc.CN) - in Disallowed store (policy decision, cannot auto-fix)" -ForegroundColor Yellow
-                $failedCount++
-                continue
-            }
-
-            Write-Host "`n  Downloading: $($mc.CN)" -ForegroundColor Cyan
-            Write-Host "    URL: $($mc.DownloadUrl)"
-            try {
-                $tmpPath = "$env:TEMP\imds_cert_$($mc.Thumbprint).crt"
-                Invoke-WebRequest -Uri $mc.DownloadUrl -OutFile $tmpPath -UseBasicParsing -TimeoutSec 15
-                Write-Host "    [OK] Downloaded" -ForegroundColor Green
-
-                $targetStore = New-Object System.Security.Cryptography.X509Certificates.X509Store($mc.Store, $mc.Location)
-                $targetStore.Open("ReadWrite")
-                $newCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($tmpPath)
-                $targetStore.Add($newCert)
-                $targetStore.Close()
-
-                Write-Host "    [OK] Installed to $($mc.Location)\$($mc.Store)" -ForegroundColor Green
-                $fixedCount++
-                Remove-Item $tmpPath -Force -ErrorAction SilentlyContinue
-            } catch {
-                Write-Host "    [FAIL] $($_.Exception.Message)" -ForegroundColor Red
-                $failedCount++
-            }
+    foreach ($mc in $missingCerts) {
+        try {
+            Install-VerifiedImdsCertificate -Thumbprint $mc.Thumbprint
+            Write-Host "  [OK] Installed verified certificate: $($mc.CN)" -ForegroundColor Green
+            $fixedCount++
+        } catch {
+            Write-Host "  [FAIL] $($mc.CN): $($_.Exception.Message)" -ForegroundColor Red
+            $failedCount++
         }
     }
 
@@ -658,4 +677,3 @@ if ($AutoFix) {
     Write-Host "`n  [INFO] AutoFix: No issues to fix." -ForegroundColor Green
 }
 Write-Host "Script completed.`n" -ForegroundColor Cyan
-

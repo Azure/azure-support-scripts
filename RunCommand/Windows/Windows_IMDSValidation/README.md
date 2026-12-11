@@ -34,7 +34,7 @@ DigiCert Global Root G2 (DF3C24F9...)
 - **Store inventory** — Checks correct store placement and warns about certs in wrong stores or the Disallowed store
 - **AIA/CRL/OCSP connectivity** — Tests all endpoints needed for certificate download and validation
 - **Actionable output** — Specific download URLs and fix steps, not just generic "go to this page"
-- **AutoFix mode** — Optional `-AutoFix` switch downloads and installs missing certificates, re-validates, and clears the activation watermark
+- **AutoFix mode** — Optional `-AutoFix` switch installs allowlisted missing certificates after HTTPS download and SHA-256 fingerprint verification, then re-validates the chain
 
 ## Prerequisites
 
@@ -51,7 +51,7 @@ Set-ExecutionPolicy Bypass -Force
 .\Windows_IMDSValidation.ps1
 ```
 
-With auto-fix (downloads missing certs, installs, re-validates, runs fclip.exe):
+With auto-fix:
 
 ```powershell
 .\Windows_IMDSValidation.ps1 -AutoFix
@@ -65,15 +65,17 @@ Or via Azure Run Command:
 | Phase 4 Output | Meaning | Action |
 |---|---|---|
 | `[OK]` | Certificate found in correct store | None needed |
-| `[MISS]` | Certificate not found | Download and install from the URL shown, or use `-AutoFix` |
+| `[MISS]` | Certificate not found | Use `-AutoFix` for allowlisted certificates, or follow the documented manual remediation path and verify fingerprints before importing |
 | `[WARN] Found in WRONG store` | Cert exists but in incorrect store | Move to the correct store |
-| `[WARN] DISALLOWED store` | Cert is explicitly blocked | Remove from Disallowed store |
+| `[WARN] DISALLOWED store` | Cert is explicitly blocked | Review with the administrator responsible for certificate policy |
 
 ### Common Scenario: "Certificate not found" but cert was installed
 
 If you installed a certificate but the script still reports a chain failure, the **next certificate up the chain** may be missing. For example, installing the OCSP intermediate (DA6D) without the cross-signed intermediate above it (B5EE) will still fail.
 
 ## Important: Auto-Download Behavior
+
+AutoFix requires HTTPS without redirects. A certificate discovered in the chain is not automatically eligible for installation. Expired certificates require separately approved replacements; AutoFix does not download replacements based on the expired certificate's identity.
 
 Windows `X509Chain.Build()` will automatically attempt to download missing intermediate certificates via AIA (Authority Information Access) extensions. This means:
 - A **PASS** result doesn't guarantee certificates are permanently installed — they may have been fetched at runtime

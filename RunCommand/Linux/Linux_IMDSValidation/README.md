@@ -1,7 +1,7 @@
 
 # Azure VM IMDS Attestation Certificate Chain Validator (Linux)
 
-This bash script validates the Azure Instance Metadata Service (IMDS) attestation certificate chain on Linux VMs. It identifies exactly which certificate is missing, detects the OCSP intermediate your VM uses, checks the trust store, tests connectivity to certificate download endpoints, and provides distro-specific fix commands.
+This bash script validates the Azure Instance Metadata Service (IMDS) attestation certificate chain on Linux VMs. It detects the OCSP intermediate your VM uses, checks the trust store, tests connectivity to certificate download endpoints, and provides remediation guidance.
 
 ## How It Works
 
@@ -13,7 +13,7 @@ The script runs 7 phases:
 4. **OCSP Detection** — Automatically detects which OCSP intermediate (02-16) your VM is using
 5. **Store Inventory** — Checks the trust store for DigiCert Root G2, Microsoft TLS RSA Root G2, and the detected OCSP intermediate
 6. **Connectivity** — Tests TCP connectivity to AIA, CRL, and OCSP endpoints
-7. **Summary** — Provides distro-specific fix commands (Ubuntu/Debian, RHEL/CentOS/Mariner, SUSE)
+7. **Summary** — Provides remediation guidance without printing unverified certificate installation commands
 
 ## Certificate Chain
 
@@ -58,14 +58,14 @@ az vm run-command invoke \
     --scripts @Linux_IMDSValidation.sh
 ```
 
-With auto-fix (downloads missing certs, installs, updates trust store, re-validates):
+With auto-fix (downloads and verifies approved intermediates before changing the trust store):
 
 ```bash
-az vm run-command invoke \\
-    --resource-group <resource-group> \\
-    --name <vm-name> \\
-    --command-id RunShellScript \\
-    --scripts @Linux_IMDSValidation.sh \\
+az vm run-command invoke \
+    --resource-group <resource-group> \
+    --name <vm-name> \
+    --command-id RunShellScript \
+    --scripts @Linux_IMDSValidation.sh \
     --parameters "--autofix"
 ```
 
@@ -86,13 +86,11 @@ chmod +x Linux_IMDSValidation.sh
 sudo ./Linux_IMDSValidation.sh
 ```
 
-## Important: DER to PEM Conversion
+## Certificate installation safeguards
 
-Certificate downloads from Microsoft are in **DER format**. Linux trust stores require **PEM format**. The script's fix commands include the conversion step (`openssl x509 -inform DER`). If you install certificates manually, always convert first:
+AutoFix requires HTTPS without redirects and checks each certificate against a pinned SHA-256 fingerprint. It validates the chain using the verified certificates as intermediates before it updates system trust. If the OCSP intermediate isn't recognized, a fingerprint changes, or the chain cannot be validated, AutoFix does not install certificates.
 
-```bash
-openssl x509 -in certificate.der -inform DER -out certificate.crt
-```
+For manual remediation, use the [Azure Certificate Authority Details](https://learn.microsoft.com/azure/security/fundamentals/azure-ca-details) and your distro's trust-store guidance. Verify certificate identity against an approved fingerprint source before converting or installing a certificate. DER-to-PEM conversion does not verify its identity.
 
 ## References
 
