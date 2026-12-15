@@ -10,8 +10,8 @@ The script runs 7 phases:
 1. **IMDS Reachability** — Confirms `169.254.169.254` is reachable from the guest OS
 2. **Attestation Fetch** — Retrieves the attested document from IMDS and extracts the signing certificate from the PKCS#7 envelope
 3. **Chain Validation** — Validates the certificate chain against the system trust store using `openssl verify`
-4. **OCSP Detection** — Automatically detects which OCSP intermediate (02-16) your VM is using
-5. **Store Inventory** — Checks the trust store for DigiCert Root G2, Microsoft TLS RSA Root G2, and the detected OCSP intermediate
+4. **OCSP Detection** — Detects the RSA or ECC family and OCSP intermediate used by your VM
+5. **Store Inventory** — Checks the trust store for the expected root and intermediates
 6. **Connectivity** — Tests TCP connectivity to AIA, CRL, and OCSP endpoints
 7. **Summary** — Provides remediation guidance without printing unverified certificate installation commands
 
@@ -26,7 +26,7 @@ DigiCert Global Root G2 (Root CA)
               └── CN=metadata.azure.com (leaf — from IMDS attested endpoint)
 ```
 
-> **Note:** Azure rotates OCSP intermediates (numbered 02 through 16). The script automatically detects which one your VM is using.
+The example shows the RSA chain. The ECC chain uses DigiCert Global Root G3, the cross-signed Microsoft TLS ECC Root G2, and an ECC OCSP intermediate.
 
 ## Supported Distributions
 
@@ -88,7 +88,7 @@ sudo ./Linux_IMDSValidation.sh
 
 ## Certificate installation safeguards
 
-AutoFix requires HTTPS without redirects and checks each certificate against a pinned SHA-256 fingerprint. It validates the chain using the verified certificates as intermediates before it updates system trust. If the OCSP intermediate isn't recognized, a fingerprint changes, or the chain cannot be validated, AutoFix does not install certificates.
+AutoFix selects only the chain detected on the VM. The allowlist covers RSA variants `02`, `04`, `06`, `08`, `10`, `12`, `14`, and `16`, and ECC variants `02`, `04`, `06`, and `08`. AutoFix requires HTTPS without redirects, checks each downloaded intermediate against its pinned SHA-256 fingerprint, and validates the chain against the expected root already in the system trust bundle. AutoFix never installs a root. If the variant isn't allowlisted, a fingerprint differs, or chain validation fails, it does not install certificates.
 
 For manual remediation, use the [Azure Certificate Authority Details](https://learn.microsoft.com/azure/security/fundamentals/azure-ca-details) and your distro's trust-store guidance. Verify certificate identity against an approved fingerprint source before converting or installing a certificate. DER-to-PEM conversion does not verify its identity.
 
