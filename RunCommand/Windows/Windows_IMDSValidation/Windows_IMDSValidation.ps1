@@ -40,8 +40,9 @@ Disclaimer:
     PS> .\Windows_IMDSValidation.ps1 -AutoFix
 
 .PARAMETER AutoFix
-    When specified, the script attempts to download and install missing intermediate
-    certificates, then re-validates the chain. Default is diagnostic-only (no changes).
+    When specified, the script attempts to install missing certificates from its
+    fingerprint allowlist via HTTPS, then re-validates the chain.
+    Default is diagnostic-only (no changes).
 #>
 
 param(
@@ -67,35 +68,58 @@ function Assert-Admin {
 Assert-Admin
 
 # ---- Known IMDS Attestation Certificate Chain --------------------------------
-# As of Jan 2026: IMDS uses OCSP responder certs chained through a cross-signed
-# intermediate to the DigiCert Global Root G2.
-# Chain: Leaf -> OCSP Intermediate -> Cross-signed Intermediate -> Root
-$KnownCerts = @(
+# Keep the SHA-256 catalog in sync with Linux_IMDSValidation.sh. Both scripts run standalone.
+$RootPins = @{
+    RSA = 'DF3C24F9BFD666761B268073FE06D1CC8D4F82A4 CB3CCBB76031E5E0138F8DD39A23F9DE47FFC35E43C1144CEA27D46A5AB1CB5F'
+    ECC = '7E04DE896A3E666D00E687D33FFAD93BE83D349E 31AD6648F8104138C738F39EA4320133393E3A18CC02296EF97C2AC9EF6731D0'
+}
+$CrossSignPins = @{
+    RSA = 'B5EE89E77326AB2BF1775BD99C19A28947FF8184 DDCD1E8A20638D4AAFF7201BB1D56452ACD2C759F1686BDC38F73DD15732BDC2'
+    ECC = '7FA05ACF9B4AABB0DE0CFAFA297DDF92FDC5F3F5 61799E3594F6FA6C9F619031E4A3C9F643FDA38C083704A5075E5709A21B1AB7'
+}
+$OcspPins = @{
+    'RSA-02' = 'F8A408B8FBEEA077B75738658641BE77154720EB EA7A25255D111FC3CE4CB8FABE3ADF9C27BBE6DB203F955066BAB4C5A71F3D08'
+    'RSA-04' = 'DA6D0400641B45AECC595D24E5037AA6BC09C358 AC8EA9F2874FD368A3E778B1A0B165EE898DB9B9687C17EDCDC76908AB58C82C'
+    'RSA-06' = '88283C78D08489718F78CD2B797333765164E911 16B74B335C6F9801CFC499E39CC292F6D13C5191BE87126226403819DA4AD213'
+    'RSA-08' = 'DDBD3DA5C09386CC36CFEC4680F17084BA7A5628 885451307A4ABF298BB28ADD793EC7826629B057ECA79E6F51DC51F42CD64A2D'
+    'RSA-10' = 'B663D8413CA35F3F22643CCBC2D3250700916B1A 6EBFF927297A5B3AAF5EAE672252C36A5158473FA5BBF0E29508D5528358F83B'
+    'RSA-12' = 'D3089DF9F47490887045B91D3FDEF6ED87F02F52 D9280DDA01FCDFE208955CC7FBEF27C3909C0A05D2C2E24E27DBB33C3BE5889C'
+    'RSA-14' = '55D9B33BDC16DDB3B663F1771F96D4324C118073 B2ABE84672548695C111FF9A9D6D8D55EABABF2FC311D02ECF86A93CD7FCE361'
+    'RSA-16' = '27E6663299D340DFE54571CECCEC01BE74495DC6 38D895F5105BC2545822C17A2444F4B0EA3D298D2C15A38296AA7295A3D85CE9'
+    'ECC-02' = '336D3E5451315294F6E1E7CFDA84E51C8B1E4054 8A7B34C8E82EFB3B5B416671230729FAD2E26279383FB2993ED2920BD6E21241'
+    'ECC-04' = '5BFF3CC51FB9C1CCE0D52F754427347545E583C5 36A52BC5A51CA90DF18A1BAFF92982301582A54C2BBE4F8D618D96D2E830A501'
+    'ECC-06' = '9BC57546ACBDB29E388CD1791B43DE4F659B844B 27B122BC1DBE12C88B1ACBEBC33030BDBCCF4DE724EC8E82266513D0797C097A'
+    'ECC-08' = 'F1C0A1828C10B43F9C651FDFC494832174BE8D07 C72C4B58522EE034B49A26EE822BC4D67C8D348756C5BB373B6A2D7B821A97B0'
+}
+
+function New-ImdsCatalogEntry {
+    param($Name, $Pins, $Type, $Store, $Url)
+    $thumbprint, $sha256 = $Pins -split ' '
     [PSCustomObject]@{
-        CN          = "DigiCert Global Root G2"
-        Thumbprint  = "DF3C24F9BFD666761B268073FE06D1CC8D4F82A4"
-        Type        = "Root CA"
-        Store       = "Root"
-        Location    = "LocalMachine"
-        DownloadUrl = "https://cacerts.digicert.com/DigiCertGlobalRootG2.crt"
-    },
-    [PSCustomObject]@{
-        CN          = "Microsoft TLS RSA Root G2"
-        Thumbprint  = "B5EE89E77326AB2BF1775BD99C19A28947FF8184"
-        Type        = "Cross-signed Intermediate (NOT a root despite its name)"
-        Store       = "CA"
-        Location    = "LocalMachine"
-        DownloadUrl = "http://caissuers.microsoft.com/pkiops/certs/Microsoft%20TLS%20RSA%20Root%20G2%20-%20xsign.crt"
-    },
-    [PSCustomObject]@{
-        CN          = "Microsoft TLS G2 RSA CA OCSP 04"
-        Thumbprint  = "DA6D0400641B45AECC595D24E5037AA6BC09C358"
-        Type        = "OCSP Responder Intermediate"
-        Store       = "CA"
-        Location    = "LocalMachine"
-        DownloadUrl = "https://www.microsoft.com/pkiops/certs/Microsoft%20TLS%20G2%20RSA%20CA%20OCSP%2004.crt"
+        CN = $Name; Thumbprint = $thumbprint; Sha256 = $sha256; Type = $Type
+        Store = $Store; Location = 'LocalMachine'; DownloadUrl = $Url
     }
-)
+}
+
+function Get-ImdsRepairChain {
+    param([string]$IssuerName)
+
+    if ($IssuerName -cmatch '^Microsoft TLS G2 (RSA|ECC) CA OCSP ([0-9]{2})$') {
+        $family = $Matches[1]
+        $variant = $Matches[2]
+        $key = "$family-$variant"
+        if ($OcspPins.ContainsKey($key)) {
+            $root = if ($family -eq 'RSA') { 'G2' } else { 'G3' }
+            $base = 'https://www.microsoft.com/pkiops/certs/'
+            New-ImdsCatalogEntry $IssuerName $OcspPins[$key] 'OCSP Intermediate' 'CA' `
+                "${base}Microsoft%20TLS%20G2%20${family}%20CA%20OCSP%20${variant}.crt"
+            New-ImdsCatalogEntry "Microsoft TLS $family Root G2" $CrossSignPins[$family] 'Cross-signed intermediate' 'CA' `
+                "${base}Microsoft%20TLS%20${family}%20Root%20G2%20-%20xsign.crt"
+            New-ImdsCatalogEntry "DigiCert Global Root $root" $RootPins[$family] 'Root CA' 'Root' `
+                "https://cacerts.digicert.com/DigiCertGlobalRoot${root}.crt"
+        }
+    }
+}
 
 # ---- Phase 1: IMDS Reachability ---------------------------------------------
 Write-Host "`n[Phase 1] IMDS Endpoint Reachability" -ForegroundColor Cyan
@@ -203,9 +227,11 @@ if ($chainBuilt -and $chainErrors.Count -eq 0) {
 Write-Host "`n[Phase 4] Certificate Store Inventory" -ForegroundColor Cyan
 Write-Host "-------------------------------------" -ForegroundColor Cyan
 
-# Build the check list from ACTUAL chain certs (dynamic) merged with known certs.
+# Build the check list from actual chain certs and the selected catalog chain.
 # IMDS rotates OCSP intermediates (02, 04, 06, 08, 10, 12, 14, 16), so we check
 # whatever the VM is actually using, not just hardcoded thumbprints.
+$issuerName = $cert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $true)
+$KnownCerts = @(Get-ImdsRepairChain -IssuerName $issuerName)
 $certsToCheck = @()
 
 # Add certs discovered in the actual chain (skip the leaf at index 0)
@@ -216,7 +242,7 @@ if ($chain.ChainElements.Count -gt 1) {
 
         # Determine expected store
         $expectedStore = "CA"
-        if ($ec.Subject -eq $ec.Issuer -or $cn -match "Root G[23]?$" -and $cn -notmatch "TLS RSA Root") {
+        if ($ec.Subject -eq $ec.Issuer) {
             $expectedStore = "Root"
         }
         $knownMatch = $KnownCerts | Where-Object { $_.Thumbprint -eq $ec.Thumbprint }
@@ -313,7 +339,7 @@ if ($chainBuilt -and $missingCerts.Count -gt 0) {
     if ($autoDownloaded.Count -gt 0) {
         Write-Host "`n  [NOTE] Chain validation PASSED but $($autoDownloaded.Count) cert(s) are not permanently" -ForegroundColor Yellow
         Write-Host "         installed. They were auto-downloaded via AIA at runtime." -ForegroundColor Yellow
-        Write-Host "         Install them permanently to avoid failures if AIA is blocked." -ForegroundColor Yellow
+        Write-Host "         Use AutoFix for approved certificates; verify fingerprints before any manual import." -ForegroundColor Yellow
     }
 }
 
@@ -420,7 +446,7 @@ foreach ($chk in $certsToCheck) {
 if ($unreachableCount -gt 0 -and ($expiringCerts.Count -gt 0 -or $expiredCerts.Count -gt 0)) {
     Write-Host "`n  [ALERT] AIA is blocked AND certificates are expiring/expired." -ForegroundColor Red
     Write-Host "          This VM cannot auto-download replacements." -ForegroundColor Red
-    Write-Host "          Manually download from the URLs above." -ForegroundColor Yellow
+    Write-Host "          For manual repair, verify fingerprints against an approved source before importing." -ForegroundColor Yellow
 }
 
 # ---- Phase 8: TLS 1.2 Check (Windows-specific) ------------------------------
@@ -521,6 +547,7 @@ if ($chainBuilt -and $chainErrors.Count -eq 0 -and $missingCerts.Count -eq 0 -an
             Write-Host "      Download : $($mc.DownloadUrl)"
             Write-Host "      Install  : $($mc.Location)\$($mc.Store)"
         }
+        Write-Host "`n  Verify fingerprints against an approved source before manually installing certificates." -ForegroundColor Yellow
         Write-Host "`n  After installing certificates:" -ForegroundColor Yellow
         Write-Host "    1. Run: fclip.exe  (from C:\Windows\System32)" -ForegroundColor Yellow
         Write-Host "    2. Restart the VM or sign out and sign back in" -ForegroundColor Yellow
@@ -545,9 +572,119 @@ if ($chainBuilt -and $chainErrors.Count -eq 0 -and $missingCerts.Count -eq 0 -an
     }
 }
 
-Write-Host "`nChain: DigiCert Global Root G2 > Microsoft TLS RSA Root G2 (cross-sign) > OCSP Intermediate > Leaf" -ForegroundColor Cyan
+if ($KnownCerts.Count -eq 3) {
+    Write-Host "`nExpected chain: $($KnownCerts[2].CN) > $($KnownCerts[1].CN) (cross-sign) > $($KnownCerts[0].CN) > Leaf" -ForegroundColor Cyan
+}
 Write-Host "Additional Information: https://aka.ms/AzVmIMDSValidation" -ForegroundColor Cyan
-# ---- AutoFix Phase: Download, Install, Re-validate --------------------------
+# ---- AutoFix Phase: Download, Verify, Install, Re-validate ------------------
+function Get-ImdsCertificateSha256 {
+    param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        [BitConverter]::ToString($sha256.ComputeHash($Certificate.RawData)).Replace('-', '')
+    } finally {
+        $sha256.Dispose()
+    }
+}
+
+function Get-VerifiedImdsIntermediate {
+    param($Approved)
+
+    if ($Approved.Store -ne 'CA' -or ([uri]$Approved.DownloadUrl).Scheme -ne 'https') {
+        throw "No approved HTTPS download or fingerprint; use the documented manual remediation path."
+    }
+    $reply = Invoke-WebRequest -Uri $approved.DownloadUrl -UseBasicParsing -TimeoutSec 15 `
+        -MaximumRedirection 0 -ErrorAction Stop
+    if ([int]$reply.StatusCode -ne 200) {
+        throw "Expected HTTP 200 from the approved HTTPS endpoint."
+    }
+    $bytes = [IO.MemoryStream]::new()
+    try {
+        $reply.RawContentStream.CopyTo($bytes)
+        $newCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes.ToArray())
+    } finally {
+        $bytes.Dispose()
+    }
+
+    if ((Get-ImdsCertificateSha256 $newCert) -ne $Approved.Sha256) {
+        $newCert.Dispose()
+        throw "Downloaded certificate fingerprint did not match the approved SHA-256 fingerprint."
+    }
+    $newCert
+}
+
+function Repair-ImdsIntermediates {
+    param($Leaf, $ExpectedChain)
+
+    if ($ExpectedChain.Count -ne 3) {
+        throw "No approved chain for the detected issuer; certificate stores unchanged."
+    }
+    $rootStore = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
+    $disallowed = [System.Security.Cryptography.X509Certificates.X509Store]::new('Disallowed', 'LocalMachine')
+    $targetStore = [System.Security.Cryptography.X509Certificates.X509Store]::new('CA', 'LocalMachine')
+    $preflight = [System.Security.Cryptography.X509Certificates.X509Chain]::new($true)
+    $staged = @()
+    try {
+        $rootStore.Open('ReadOnly')
+        $disallowed.Open('ReadOnly')
+        $targetStore.Open('ReadOnly')
+        $rootPresent = $rootStore.Certificates | Where-Object {
+            $_.Thumbprint -eq $ExpectedChain[2].Thumbprint -and
+                (Get-ImdsCertificateSha256 $_) -eq $ExpectedChain[2].Sha256
+        }
+        if (-not $rootPresent) {
+            throw "Expected root is not in the local machine trust store; certificate stores unchanged."
+        }
+        $blocked = $disallowed.Certificates | Where-Object { $_.Thumbprint -in $ExpectedChain.Thumbprint }
+        if ($blocked) {
+            throw "An expected certificate is in the Disallowed store; certificate stores unchanged."
+        }
+
+        foreach ($entry in $ExpectedChain[0..1]) {
+            $installed = $targetStore.Certificates | Where-Object {
+                $_.Thumbprint -eq $entry.Thumbprint -and (Get-ImdsCertificateSha256 $_) -eq $entry.Sha256
+            } | Select-Object -First 1
+            if ($installed) {
+                [void]$preflight.ChainPolicy.ExtraStore.Add($installed)
+            } else {
+                $candidate = Get-VerifiedImdsIntermediate $entry
+                $staged += $candidate
+                [void]$preflight.ChainPolicy.ExtraStore.Add($candidate)
+            }
+        }
+        $preflight.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::Online
+        if (-not $preflight.Build($Leaf) -or $preflight.ChainElements.Count -ne 4) {
+            throw "The selected IMDS chain did not validate; certificate stores unchanged."
+        }
+        for ($i = 0; $i -lt $ExpectedChain.Count; $i++) {
+            if ((Get-ImdsCertificateSha256 $preflight.ChainElements[$i + 1].Certificate) -ne $ExpectedChain[$i].Sha256) {
+                throw "The validated chain did not match the approved chain; certificate stores unchanged."
+            }
+        }
+        if ($staged.Count -eq 0) { return 0 }
+
+        $targetStore.Close()
+        $targetStore.Open('ReadWrite')
+        $added = @()
+        try {
+            foreach ($candidate in $staged) {
+                $targetStore.Add($candidate)
+                $added += $candidate
+            }
+        } catch {
+            foreach ($candidate in $added) { $targetStore.Remove($candidate) }
+            throw
+        }
+        $added.Count
+    } finally {
+        $preflight.Dispose()
+        $targetStore.Dispose()
+        $disallowed.Dispose()
+        $rootStore.Dispose()
+        foreach ($candidate in $staged) { $candidate.Dispose() }
+    }
+}
+
 if ($AutoFix) {
     Write-Host "`n=============================================" -ForegroundColor Magenta
     Write-Host " AutoFix: Attempting remediation" -ForegroundColor Magenta
@@ -569,64 +706,17 @@ if ($AutoFix) {
         }
     }
 
-    # Fix expired certs (re-download from AIA)
+    # An expired certificate's fingerprint cannot identify its replacement.
     if ($expiredCerts.Count -gt 0) {
-        Write-Host "`n  Replacing $($expiredCerts.Count) expired certificate(s)..." -ForegroundColor Cyan
-        foreach ($ec in $expiredCerts) {
-            try {
-                $tmpPath = "$env:TEMP\imds_cert_expired_$($ec.Thumbprint).crt"
-                Invoke-WebRequest -Uri $ec.DownloadUrl -OutFile $tmpPath -UseBasicParsing -TimeoutSec 15
-                $targetStore = New-Object System.Security.Cryptography.X509Certificates.X509Store($ec.Store, $ec.Location)
-                $targetStore.Open("ReadWrite")
-                $newCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($tmpPath)
-                $targetStore.Add($newCert)
-                $targetStore.Close()
-                Write-Host "  [OK] Replaced expired $($ec.CN)" -ForegroundColor Green
-                $fixedCount++
-                Remove-Item $tmpPath -Force -ErrorAction SilentlyContinue
-            } catch {
-                Write-Host "  [FAIL] $($ec.CN): $($_.Exception.Message)" -ForegroundColor Red
-                $failedCount++
-            }
-        }
+        Write-Host "  [INFO] Review expired certificates after clock resync. Replacements require separately approved fingerprints." -ForegroundColor Yellow
     }
-
-    # Fix missing certs
-    if ($missingCerts.Count -gt 0) {
-        Write-Host "`n  Installing $($missingCerts.Count) missing certificate(s)..." -ForegroundColor Cyan
-        foreach ($mc in $missingCerts) {
-            # Skip certs in the Disallowed store
-            $disStore = New-Object System.Security.Cryptography.X509Certificates.X509Store("Disallowed", $mc.Location)
-            $disStore.Open("ReadOnly")
-            $inDisallowed = $disStore.Certificates | Where-Object { $_.Thumbprint -eq $mc.Thumbprint }
-            $disStore.Close()
-            if ($inDisallowed) {
-                Write-Host "`n  [SKIP] $($mc.CN) - in Disallowed store (policy decision, cannot auto-fix)" -ForegroundColor Yellow
-                $failedCount++
-                continue
-            }
-
-            Write-Host "`n  Downloading: $($mc.CN)" -ForegroundColor Cyan
-            Write-Host "    URL: $($mc.DownloadUrl)"
-            try {
-                $tmpPath = "$env:TEMP\imds_cert_$($mc.Thumbprint).crt"
-                Invoke-WebRequest -Uri $mc.DownloadUrl -OutFile $tmpPath -UseBasicParsing -TimeoutSec 15
-                Write-Host "    [OK] Downloaded" -ForegroundColor Green
-
-                $targetStore = New-Object System.Security.Cryptography.X509Certificates.X509Store($mc.Store, $mc.Location)
-                $targetStore.Open("ReadWrite")
-                $newCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($tmpPath)
-                $targetStore.Add($newCert)
-                $targetStore.Close()
-
-                Write-Host "    [OK] Installed to $($mc.Location)\$($mc.Store)" -ForegroundColor Green
-                $fixedCount++
-                Remove-Item $tmpPath -Force -ErrorAction SilentlyContinue
-            } catch {
-                Write-Host "    [FAIL] $($_.Exception.Message)" -ForegroundColor Red
-                $failedCount++
-            }
-        }
+    try {
+        $installedCount = Repair-ImdsIntermediates -Leaf $cert -ExpectedChain $KnownCerts
+        Write-Host "  [OK] Installed $installedCount verified intermediate(s)." -ForegroundColor Green
+        $fixedCount += $installedCount
+    } catch {
+        Write-Host "  [FAIL] $($_.Exception.Message)" -ForegroundColor Red
+        $failedCount++
     }
 
     # Re-validate the chain
@@ -658,4 +748,3 @@ if ($AutoFix) {
     Write-Host "`n  [INFO] AutoFix: No issues to fix." -ForegroundColor Green
 }
 Write-Host "Script completed.`n" -ForegroundColor Cyan
-
